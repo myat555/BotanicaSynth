@@ -24,7 +24,7 @@ public:
     ~BotanicaSynthAudioProcessor() override;
 
     //==============================================================================
-    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void prepareToPlay (double newSampleRate, int samplesPerBlock) override;
     void releaseResources() override;
 
    #ifndef JucePlugin_PreferredChannelConfigurations
@@ -56,7 +56,84 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
+    void loadSample(const juce::File& file);
+    void triggerSample(float position);
+    void stopPlayback();
+    void togglePlayback();
+    juce::AudioBuffer<float>* getCurrentSample() { return &sampleBuffer; }
+    float getSampleLength() const { return static_cast<float>(sampleBuffer.getNumSamples()); }
+    bool isPlaying() const { return playbackPosition >= 0; }
+    float getPlaybackPosition() const { return static_cast<float>(playbackPosition); }
+    float getCurrentPosition() const { return isPlaying() ? static_cast<float>(playbackPosition) : static_cast<float>(pausedPosition); }
+
+    // Granular synthesis parameters
+    void setGrainSize(float sizeMs);
+    void setGrainDensity(float density);
+    void setGrainPosition(float position);
+    void setGrainSpread(float spread);
+    void setGrainPitch(float pitch);
+    void setGrainReverse(bool reverse);
+    void setFreeze(bool freeze);
+    void setGranularMode(bool enabled);
+
+    float getGrainSize() const { return grainSizeMs; }
+    float getGrainDensity() const { return grainDensity; }
+    float getGrainPosition() const { return grainPosition; }
+    float getGrainSpread() const { return grainSpread; }
+    float getGrainPitch() const { return grainPitch; }
+    bool getGrainReverse() const { return grainReverse; }
+    bool getFreeze() const { return freeze; }
+    bool getGranularMode() const { return granularMode; }
+
 private:
+    // Sample playback
+    juce::AudioBuffer<float> sampleBuffer;
+    double sampleRate = 44100.0;
+    double playbackPosition = -1.0;
+    double pausedPosition = 0.0;
+    bool isLooping = false;
+    juce::CriticalSection bufferLock;
+
+    // Granular synthesis parameters
+    float grainSizeMs = 100.0f;        // Grain size in milliseconds
+    float grainDensity = 10.0f;        // Grains per second
+    float grainPosition = 0.5f;        // Position in sample (0-1)
+    float grainSpread = 0.1f;          // Position randomization
+    float grainPitch = 1.0f;           // Pitch multiplier (0.5 = -12st, 2.0 = +12st)
+    bool grainReverse = false;         // Reverse grain playback
+    bool freeze = false;               // Freeze grain position
+    bool granularMode = false;         // Enable granular synthesis
+
+    // Grain management
+    struct Grain
+    {
+        double startPosition;      // Position in sample buffer
+        double currentPosition;    // Current playback position within grain
+        double grainLength;        // Length of grain in samples
+        double pitchRatio;         // Pitch ratio for this grain
+        float amplitude;           // Current amplitude (envelope)
+        bool isActive;             // Is this grain currently playing
+        bool isReverse;           // Play grain in reverse
+        int samplesRemaining;      // Samples left to play
+
+        Grain() : startPosition(0), currentPosition(0), grainLength(0),
+                 pitchRatio(1.0), amplitude(0), isActive(false),
+                 isReverse(false), samplesRemaining(0) {}
+    };
+
+    static const int maxGrains = 128;  // Maximum concurrent grains
+    Grain grains[maxGrains];
+    int nextGrainIndex = 0;
+    double samplesUntilNextGrain = 0.0;
+    double frozenPosition = 0.0;       // Position when freeze was enabled
+
+    // Granular synthesis methods
+    float getInterpolatedSample(int channel, double position) const;
+    void updateGranularSynthesis(juce::AudioBuffer<float>& buffer);
+    void triggerNewGrain();
+    float calculateGrainEnvelope(float position) const; // position 0-1 within grain
+    juce::Random random;
+
     //==============================================================================
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (BotanicaSynthAudioProcessor)
 };

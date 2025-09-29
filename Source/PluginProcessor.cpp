@@ -79,22 +79,25 @@ int BotanicaSynthAudioProcessor::getCurrentProgram()
 
 void BotanicaSynthAudioProcessor::setCurrentProgram (int index)
 {
+    juce::ignoreUnused(index);
 }
 
 const juce::String BotanicaSynthAudioProcessor::getProgramName (int index)
 {
+    juce::ignoreUnused(index);
     return {};
 }
 
 void BotanicaSynthAudioProcessor::changeProgramName (int index, const juce::String& newName)
 {
+    juce::ignoreUnused(index, newName);
 }
 
 //==============================================================================
-void BotanicaSynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+void BotanicaSynthAudioProcessor::prepareToPlay (double newSampleRate, int samplesPerBlock)
 {
-    // Use this method as the place to do any pre-playback
-    // initialisation that you need..
+    juce::ignoreUnused(samplesPerBlock);
+    sampleRate = newSampleRate;
 }
 
 void BotanicaSynthAudioProcessor::releaseResources()
@@ -131,30 +134,59 @@ bool BotanicaSynthAudioProcessor::isBusesLayoutSupported (const BusesLayout& lay
 
 void BotanicaSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
+    juce::ignoreUnused(midiMessages);
     juce::ScopedNoDenormals noDenormals;
     auto totalNumInputChannels  = getTotalNumInputChannels();
     auto totalNumOutputChannels = getTotalNumOutputChannels();
 
-    // In case we have more outputs than inputs, this code clears any output
-    // channels that didn't contain input data, (because these aren't
-    // guaranteed to be empty - they may contain garbage).
-    // This is here to avoid people getting screaming feedback
-    // when they first compile a plugin, but obviously you don't need to keep
-    // this code if your algorithm always overwrites all the output channels.
     for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
         buffer.clear (i, 0, buffer.getNumSamples());
 
-    // This is the place where you'd normally do the guts of your plugin's
-    // audio processing...
-    // Make sure to reset the state if your inner loop is processing
-    // the samples and the outer loop is handling the channels.
-    // Alternatively, you can process the samples with the channels
-    // interleaved by keeping the same state.
-    for (int channel = 0; channel < totalNumInputChannels; ++channel)
-    {
-        auto* channelData = buffer.getWritePointer (channel);
+    buffer.clear();
 
-        // ..do something to the data...
+    juce::ScopedLock lock(bufferLock);
+
+    if (sampleBuffer.getNumSamples() > 0)
+    {
+        if (granularMode)
+        {
+            // Granular synthesis mode
+            updateGranularSynthesis(buffer);
+        }
+        else if (playbackPosition >= 0.0)
+        {
+            // Normal sample playback mode
+            const int numSamplesToProcess = buffer.getNumSamples();
+            const int sampleBufferChannels = juce::jmin(sampleBuffer.getNumChannels(), totalNumOutputChannels);
+            const double sampleBufferLength = static_cast<double>(sampleBuffer.getNumSamples());
+
+            for (int sample = 0; sample < numSamplesToProcess; ++sample)
+            {
+                if (playbackPosition >= 0.0 && playbackPosition < sampleBufferLength - 1.0)
+                {
+                    for (int channel = 0; channel < sampleBufferChannels; ++channel)
+                    {
+                        auto* outputData = buffer.getWritePointer(channel);
+                        outputData[sample] = getInterpolatedSample(channel, playbackPosition);
+                    }
+                    playbackPosition += 1.0;
+                }
+                else
+                {
+                    if (!isLooping)
+                    {
+                        pausedPosition = 0.0;
+                        playbackPosition = -1.0;
+                        break;
+                    }
+                    else
+                    {
+                        playbackPosition = 0.0;
+                        pausedPosition = 0.0;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -172,19 +204,268 @@ juce::AudioProcessorEditor* BotanicaSynthAudioProcessor::createEditor()
 //==============================================================================
 void BotanicaSynthAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
-    // You should use this method to store your parameters in the memory block.
-    // You could do that either as raw data, or use the XML or ValueTree classes
-    // as intermediaries to make it easy to save and load complex data.
+    juce::ignoreUnused(destData);
 }
 
 void BotanicaSynthAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
-    // You should use this method to restore your parameters from this memory block,
-    // whose contents will have been created by the getStateInformation() call.
+    juce::ignoreUnused(data, sizeInBytes);
 }
 
 //==============================================================================
 // This creates new instances of the plugin..
+void BotanicaSynthAudioProcessor::loadSample(const juce::File& file)
+{
+    juce::AudioFormatManager formatManager;
+    formatManager.registerBasicFormats();
+
+    std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
+
+    if (reader != nullptr)
+    {
+        juce::AudioBuffer<float> newBuffer;
+        newBuffer.setSize(reader->numChannels, static_cast<int>(reader->lengthInSamples));
+        reader->read(&newBuffer, 0, static_cast<int>(reader->lengthInSamples), 0, true, true);
+
+        {
+            juce::ScopedLock lock(bufferLock);
+            sampleBuffer = std::move(newBuffer);
+            playbackPosition = -1.0;
+            pausedPosition = 0.0; // Reset pause position for new sample
+        }
+    }
+}
+
+void BotanicaSynthAudioProcessor::triggerSample(float position)
+{
+    juce::ScopedLock lock(bufferLock);
+    if (sampleBuffer.getNumSamples() > 0)
+    {
+        double newPos = static_cast<double>(position) * static_cast<double>(sampleBuffer.getNumSamples());
+        newPos = juce::jlimit(0.0, static_cast<double>(sampleBuffer.getNumSamples()) - 1.0, newPos);
+
+        playbackPosition = newPos;
+        pausedPosition = newPos; // Also update pause position so it remembers this spot
+    }
+}
+
+void BotanicaSynthAudioProcessor::stopPlayback()
+{
+    juce::ScopedLock lock(bufferLock);
+    playbackPosition = -1.0;
+    pausedPosition = 0.0; // Reset to beginning when explicitly stopped
+}
+
+void BotanicaSynthAudioProcessor::togglePlayback()
+{
+    juce::ScopedLock lock(bufferLock);
+    if (sampleBuffer.getNumSamples() > 0)
+    {
+        if (playbackPosition >= 0.0)
+        {
+            // Currently playing - pause and remember position
+            pausedPosition = playbackPosition;
+            playbackPosition = -1.0;
+        }
+        else
+        {
+            // Currently paused - resume from paused position
+            playbackPosition = pausedPosition;
+            // Ensure we don't start beyond the end of the sample
+            playbackPosition = juce::jlimit(0.0, static_cast<double>(sampleBuffer.getNumSamples()) - 1.0, playbackPosition);
+        }
+    }
+}
+
+float BotanicaSynthAudioProcessor::getInterpolatedSample(int channel, double position) const
+{
+    if (sampleBuffer.getNumSamples() == 0 || channel >= sampleBuffer.getNumChannels())
+        return 0.0f;
+
+    const auto* channelData = sampleBuffer.getReadPointer(channel);
+    const int intPos = static_cast<int>(position);
+    const double fraction = position - static_cast<double>(intPos);
+
+    if (intPos >= sampleBuffer.getNumSamples() - 1)
+        return channelData[sampleBuffer.getNumSamples() - 1];
+
+    const float sample1 = channelData[intPos];
+    const float sample2 = channelData[intPos + 1];
+
+    return static_cast<float>(sample1 + fraction * (sample2 - sample1));
+}
+
+// Granular synthesis parameter setters
+void BotanicaSynthAudioProcessor::setGrainSize(float sizeMs)
+{
+    juce::ScopedLock lock(bufferLock);
+    grainSizeMs = juce::jlimit(10.0f, 2000.0f, sizeMs);
+}
+
+void BotanicaSynthAudioProcessor::setGrainDensity(float density)
+{
+    juce::ScopedLock lock(bufferLock);
+    grainDensity = juce::jlimit(0.1f, 100.0f, density);
+}
+
+void BotanicaSynthAudioProcessor::setGrainPosition(float position)
+{
+    juce::ScopedLock lock(bufferLock);
+    grainPosition = juce::jlimit(0.0f, 1.0f, position);
+}
+
+void BotanicaSynthAudioProcessor::setGrainSpread(float spread)
+{
+    juce::ScopedLock lock(bufferLock);
+    grainSpread = juce::jlimit(0.0f, 1.0f, spread);
+}
+
+void BotanicaSynthAudioProcessor::setGrainPitch(float pitch)
+{
+    juce::ScopedLock lock(bufferLock);
+    grainPitch = juce::jlimit(0.25f, 4.0f, pitch); // +/-24 semitones
+}
+
+void BotanicaSynthAudioProcessor::setGrainReverse(bool reverse)
+{
+    juce::ScopedLock lock(bufferLock);
+    grainReverse = reverse;
+}
+
+void BotanicaSynthAudioProcessor::setFreeze(bool freezeState)
+{
+    juce::ScopedLock lock(bufferLock);
+    if (freeze != freezeState)
+    {
+        freeze = freezeState;
+        if (freeze)
+        {
+            // Store current position when freezing
+            frozenPosition = grainPosition * sampleBuffer.getNumSamples();
+        }
+    }
+}
+
+void BotanicaSynthAudioProcessor::setGranularMode(bool enabled)
+{
+    juce::ScopedLock lock(bufferLock);
+    granularMode = enabled;
+    if (enabled)
+    {
+        // Initialize granular synthesis
+        for (int i = 0; i < maxGrains; ++i)
+            grains[i].isActive = false;
+        nextGrainIndex = 0;
+        samplesUntilNextGrain = 0.0;
+    }
+}
+
+// Granular synthesis core methods
+void BotanicaSynthAudioProcessor::updateGranularSynthesis(juce::AudioBuffer<float>& buffer)
+{
+    if (!granularMode || sampleBuffer.getNumSamples() == 0)
+        return;
+
+    const int numSamples = buffer.getNumSamples();
+    const int numChannels = juce::jmin(sampleBuffer.getNumChannels(), buffer.getNumChannels());
+
+    for (int sample = 0; sample < numSamples; ++sample)
+    {
+        // Check if we need to trigger a new grain
+        if (samplesUntilNextGrain <= 0.0)
+        {
+            triggerNewGrain();
+            // Calculate next grain trigger time
+            double grainInterval = sampleRate / grainDensity;
+            samplesUntilNextGrain = grainInterval;
+        }
+        samplesUntilNextGrain -= 1.0;
+
+        // Process all active grains
+        float outputSample = 0.0f;
+        for (int g = 0; g < maxGrains; ++g)
+        {
+            Grain& grain = grains[g];
+            if (!grain.isActive)
+                continue;
+
+            // Calculate grain position and envelope
+            float grainProgress = static_cast<float>(grain.currentPosition / grain.grainLength);
+            float envelope = calculateGrainEnvelope(grainProgress);
+
+            if (envelope > 0.0f && grain.startPosition >= 0 && grain.startPosition < sampleBuffer.getNumSamples())
+            {
+                double samplePos = grain.startPosition + grain.currentPosition;
+                if (grain.isReverse)
+                    samplePos = grain.startPosition + grain.grainLength - grain.currentPosition;
+
+                // Ensure we stay within buffer bounds
+                samplePos = juce::jlimit(0.0, static_cast<double>(sampleBuffer.getNumSamples() - 1), samplePos);
+
+                float grainSample = getInterpolatedSample(0, samplePos); // Use first channel for grain source
+                outputSample += grainSample * envelope * 0.1f; // Scale down to prevent clipping
+            }
+
+            // Advance grain position
+            grain.currentPosition += grain.pitchRatio;
+            grain.samplesRemaining--;
+
+            // Deactivate grain if finished
+            if (grain.samplesRemaining <= 0 || grain.currentPosition >= grain.grainLength)
+            {
+                grain.isActive = false;
+            }
+        }
+
+        // Write to all output channels
+        for (int channel = 0; channel < numChannels; ++channel)
+        {
+            auto* channelData = buffer.getWritePointer(channel);
+            channelData[sample] = outputSample;
+        }
+    }
+}
+
+void BotanicaSynthAudioProcessor::triggerNewGrain()
+{
+    if (sampleBuffer.getNumSamples() == 0)
+        return;
+
+    // Find next available grain slot
+    Grain& grain = grains[nextGrainIndex];
+    nextGrainIndex = (nextGrainIndex + 1) % maxGrains;
+
+    // Calculate grain parameters
+    double grainLengthSamples = (grainSizeMs / 1000.0) * sampleRate;
+    grain.grainLength = grainLengthSamples;
+    grain.currentPosition = 0.0;
+    grain.samplesRemaining = static_cast<int>(grainLengthSamples);
+
+    // Calculate grain start position
+    double basePosition = freeze ? frozenPosition : grainPosition * sampleBuffer.getNumSamples();
+    double spreadAmount = (random.nextFloat() - 0.5f) * 2.0f * grainSpread * sampleBuffer.getNumSamples();
+    grain.startPosition = juce::jlimit(0.0, static_cast<double>(sampleBuffer.getNumSamples() - grainLengthSamples),
+                                     basePosition + spreadAmount);
+
+    // Set grain properties
+    grain.pitchRatio = grainPitch;
+    grain.isReverse = grainReverse;
+    grain.isActive = true;
+
+    // Add slight pitch randomization per grain for texture
+    float pitchRandomization = (random.nextFloat() - 0.5f) * 0.02f; // +/- 1%
+    grain.pitchRatio *= (1.0f + pitchRandomization);
+}
+
+float BotanicaSynthAudioProcessor::calculateGrainEnvelope(float position) const
+{
+    // Hanning window for smooth grain envelope
+    if (position < 0.0f || position > 1.0f)
+        return 0.0f;
+
+    return 0.5f * (1.0f - std::cos(2.0f * juce::MathConstants<float>::pi * position));
+}
+
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
     return new BotanicaSynthAudioProcessor();
