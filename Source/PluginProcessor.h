@@ -66,6 +66,14 @@ public:
     float getPlaybackPosition() const { return static_cast<float>(playbackPosition); }
     float getCurrentPosition() const { return isPlaying() ? static_cast<float>(playbackPosition) : static_cast<float>(pausedPosition); }
 
+    // Loop region parameters
+    void setLoopStart(float position);
+    void setLoopEnd(float position);
+    void setLoopEnabled(bool enabled);
+    float getLoopStart() const { return loopStart; }
+    float getLoopEnd() const { return loopEnd; }
+    bool getLoopEnabled() const { return loopEnabled; }
+
     // Granular synthesis parameters
     void setGrainSize(float sizeMs);
     void setGrainDensity(float density);
@@ -85,6 +93,18 @@ public:
     bool getFreeze() const { return freeze; }
     bool getGranularMode() const { return granularMode; }
 
+    // ADSR Envelope parameters
+    void setAttack(float attackMs);
+    void setDecay(float decayMs);
+    void setSustain(float sustainLevel);
+    void setRelease(float releaseMs);
+    void setADSREnabled(bool enabled);
+    float getAttack() const { return attackMs; }
+    float getDecay() const { return decayMs; }
+    float getSustain() const { return sustainLevel; }
+    float getRelease() const { return releaseMs; }
+    bool getADSREnabled() const { return adsrEnabled; }
+
 private:
     // Sample playback
     juce::AudioBuffer<float> sampleBuffer;
@@ -93,6 +113,24 @@ private:
     double pausedPosition = 0.0;
     bool isLooping = false;
     juce::CriticalSection bufferLock;
+
+    // Loop region
+    float loopStart = 0.0f;    // Normalized 0-1
+    float loopEnd = 1.0f;      // Normalized 0-1
+    bool loopEnabled = false;
+
+    // ADSR Envelope
+    float attackMs = 10.0f;
+    float decayMs = 100.0f;
+    float sustainLevel = 0.7f;
+    float releaseMs = 200.0f;
+    bool adsrEnabled = false;
+
+    // Envelope state
+    enum class EnvelopePhase { Idle, Attack, Decay, Sustain, Release };
+    EnvelopePhase envelopePhase = EnvelopePhase::Idle;
+    double envelopeLevel = 0.0;
+    double envelopeSampleCounter = 0.0;
 
     // Granular synthesis parameters
     float grainSizeMs = 100.0f;        // Grain size in milliseconds
@@ -131,8 +169,15 @@ private:
     float getInterpolatedSample(int channel, double position) const;
     void updateGranularSynthesis(juce::AudioBuffer<float>& buffer);
     void triggerNewGrain();
+    void clearAllGrains();
     float calculateGrainEnvelope(float position) const; // position 0-1 within grain
     juce::Random random;
+
+    // ADSR Envelope methods
+    void triggerEnvelope();
+    void releaseEnvelope();
+    float processEnvelope();
+    void resetEnvelope();
 
     //==============================================================================
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (BotanicaSynthAudioProcessor)

@@ -146,34 +146,50 @@ void BotanicaSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer
 
     juce::ScopedLock lock(bufferLock);
 
-    if (sampleBuffer.getNumSamples() > 0)
+    // Only process audio if playback is active
+    if (sampleBuffer.getNumSamples() > 0 && playbackPosition >= 0.0)
     {
         if (granularMode)
         {
-            // Granular synthesis mode
+            // Granular synthesis mode - only when playing
             updateGranularSynthesis(buffer);
         }
-        else if (playbackPosition >= 0.0)
+        else
         {
             // Normal sample playback mode
             const int numSamplesToProcess = buffer.getNumSamples();
             const int sampleBufferChannels = juce::jmin(sampleBuffer.getNumChannels(), totalNumOutputChannels);
             const double sampleBufferLength = static_cast<double>(sampleBuffer.getNumSamples());
 
+            // Calculate loop boundaries in samples
+            double loopStartSample = loopEnabled ? loopStart * sampleBufferLength : 0.0;
+            double loopEndSample = loopEnabled ? loopEnd * sampleBufferLength : sampleBufferLength;
+
             for (int sample = 0; sample < numSamplesToProcess; ++sample)
             {
                 if (playbackPosition >= 0.0 && playbackPosition < sampleBufferLength - 1.0)
                 {
+                    // Process ADSR envelope
+                    float envelopeGain = processEnvelope();
+
                     for (int channel = 0; channel < sampleBufferChannels; ++channel)
                     {
                         auto* outputData = buffer.getWritePointer(channel);
-                        outputData[sample] = getInterpolatedSample(channel, playbackPosition);
+                        float sampleValue = getInterpolatedSample(channel, playbackPosition);
+                        outputData[sample] = sampleValue * envelopeGain;
                     }
                     playbackPosition += 1.0;
+
+                    // Check if we've reached the loop end point
+                    if (loopEnabled && playbackPosition >= loopEndSample)
+                    {
+                        playbackPosition = loopStartSample;
+                        pausedPosition = loopStartSample;
+                    }
                 }
                 else
                 {
-                    if (!isLooping)
+                    if (!isLooping && !loopEnabled)
                     {
                         pausedPosition = 0.0;
                         playbackPosition = -1.0;
@@ -181,8 +197,8 @@ void BotanicaSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer
                     }
                     else
                     {
-                        playbackPosition = 0.0;
-                        pausedPosition = 0.0;
+                        playbackPosition = loopEnabled ? loopStartSample : 0.0;
+                        pausedPosition = playbackPosition;
                     }
                 }
             }
@@ -246,6 +262,10 @@ void BotanicaSynthAudioProcessor::triggerSample(float position)
 
         playbackPosition = newPos;
         pausedPosition = newPos; // Also update pause position so it remembers this spot
+
+        // Trigger ADSR envelope when starting playback
+        if (adsrEnabled)
+            triggerEnvelope();
     }
 }
 
@@ -254,6 +274,8 @@ void BotanicaSynthAudioProcessor::stopPlayback()
     juce::ScopedLock lock(bufferLock);
     playbackPosition = -1.0;
     pausedPosition = 0.0; // Reset to beginning when explicitly stopped
+    clearAllGrains(); // Clear any active granular grains
+    resetEnvelope(); // Reset ADSR envelope
 }
 
 void BotanicaSynthAudioProcessor::togglePlayback()
@@ -266,6 +288,11 @@ void BotanicaSynthAudioProcessor::togglePlayback()
             // Currently playing - pause and remember position
             pausedPosition = playbackPosition;
             playbackPosition = -1.0;
+            clearAllGrains(); // Clear grains when pausing
+
+            // Trigger release phase of ADSR
+            if (adsrEnabled)
+                releaseEnvelope();
         }
         else
         {
@@ -273,6 +300,10 @@ void BotanicaSynthAudioProcessor::togglePlayback()
             playbackPosition = pausedPosition;
             // Ensure we don't start beyond the end of the sample
             playbackPosition = juce::jlimit(0.0, static_cast<double>(sampleBuffer.getNumSamples()) - 1.0, playbackPosition);
+
+            // Trigger ADSR envelope when resuming
+            if (adsrEnabled)
+                triggerEnvelope();
         }
     }
 }
@@ -464,6 +495,182 @@ float BotanicaSynthAudioProcessor::calculateGrainEnvelope(float position) const
         return 0.0f;
 
     return 0.5f * (1.0f - std::cos(2.0f * juce::MathConstants<float>::pi * position));
+}
+
+void BotanicaSynthAudioProcessor::clearAllGrains()
+{
+    // Deactivate all active grains to silence granular processing immediately
+    for (int i = 0; i < maxGrains; ++i)
+        grains[i].isActive = false;
+
+    samplesUntilNextGrain = 0.0;
+}
+
+// Loop region setters
+void BotanicaSynthAudioProcessor::setLoopStart(float position)
+{
+    juce::ScopedLock lock(bufferLock);
+    loopStart = juce::jlimit(0.0f, 1.0f, position);
+    // Ensure loop start is before loop end
+    if (loopStart >= loopEnd)
+        loopEnd = juce::jmin(1.0f, loopStart + 0.01f);
+}
+
+void BotanicaSynthAudioProcessor::setLoopEnd(float position)
+{
+    juce::ScopedLock lock(bufferLock);
+    loopEnd = juce::jlimit(0.0f, 1.0f, position);
+    // Ensure loop end is after loop start
+    if (loopEnd <= loopStart)
+        loopStart = juce::jmax(0.0f, loopEnd - 0.01f);
+}
+
+void BotanicaSynthAudioProcessor::setLoopEnabled(bool enabled)
+{
+    juce::ScopedLock lock(bufferLock);
+    loopEnabled = enabled;
+}
+
+// ADSR Envelope setters
+void BotanicaSynthAudioProcessor::setAttack(float attackTimeMs)
+{
+    juce::ScopedLock lock(bufferLock);
+    attackMs = juce::jlimit(0.1f, 5000.0f, attackTimeMs);
+}
+
+void BotanicaSynthAudioProcessor::setDecay(float decayTimeMs)
+{
+    juce::ScopedLock lock(bufferLock);
+    decayMs = juce::jlimit(0.1f, 5000.0f, decayTimeMs);
+}
+
+void BotanicaSynthAudioProcessor::setSustain(float level)
+{
+    juce::ScopedLock lock(bufferLock);
+    sustainLevel = juce::jlimit(0.0f, 1.0f, level);
+}
+
+void BotanicaSynthAudioProcessor::setRelease(float releaseTimeMs)
+{
+    juce::ScopedLock lock(bufferLock);
+    releaseMs = juce::jlimit(0.1f, 5000.0f, releaseTimeMs);
+}
+
+void BotanicaSynthAudioProcessor::setADSREnabled(bool enabled)
+{
+    juce::ScopedLock lock(bufferLock);
+    adsrEnabled = enabled;
+    if (!enabled)
+        resetEnvelope();
+}
+
+// ADSR Envelope methods
+void BotanicaSynthAudioProcessor::triggerEnvelope()
+{
+    envelopePhase = EnvelopePhase::Attack;
+    envelopeSampleCounter = 0.0;
+}
+
+void BotanicaSynthAudioProcessor::releaseEnvelope()
+{
+    if (envelopePhase != EnvelopePhase::Idle)
+    {
+        envelopePhase = EnvelopePhase::Release;
+        envelopeSampleCounter = 0.0;
+    }
+}
+
+void BotanicaSynthAudioProcessor::resetEnvelope()
+{
+    envelopePhase = EnvelopePhase::Idle;
+    envelopeLevel = 0.0;
+    envelopeSampleCounter = 0.0;
+}
+
+float BotanicaSynthAudioProcessor::processEnvelope()
+{
+    if (!adsrEnabled || envelopePhase == EnvelopePhase::Idle)
+        return 1.0f;
+
+    double attackSamples = (attackMs / 1000.0) * sampleRate;
+    double decaySamples = (decayMs / 1000.0) * sampleRate;
+    double releaseSamples = (releaseMs / 1000.0) * sampleRate;
+
+    switch (envelopePhase)
+    {
+        case EnvelopePhase::Attack:
+            if (attackSamples > 0.0)
+            {
+                envelopeLevel = envelopeSampleCounter / attackSamples;
+                envelopeSampleCounter += 1.0;
+
+                if (envelopeLevel >= 1.0)
+                {
+                    envelopeLevel = 1.0;
+                    envelopePhase = EnvelopePhase::Decay;
+                    envelopeSampleCounter = 0.0;
+                }
+            }
+            else
+            {
+                envelopeLevel = 1.0;
+                envelopePhase = EnvelopePhase::Decay;
+            }
+            break;
+
+        case EnvelopePhase::Decay:
+            if (decaySamples > 0.0)
+            {
+                double decayProgress = envelopeSampleCounter / decaySamples;
+                envelopeLevel = 1.0 - (decayProgress * (1.0 - sustainLevel));
+                envelopeSampleCounter += 1.0;
+
+                if (envelopeLevel <= sustainLevel || envelopeSampleCounter >= decaySamples)
+                {
+                    envelopeLevel = sustainLevel;
+                    envelopePhase = EnvelopePhase::Sustain;
+                    envelopeSampleCounter = 0.0;
+                }
+            }
+            else
+            {
+                envelopeLevel = sustainLevel;
+                envelopePhase = EnvelopePhase::Sustain;
+            }
+            break;
+
+        case EnvelopePhase::Sustain:
+            envelopeLevel = sustainLevel;
+            break;
+
+        case EnvelopePhase::Release:
+            if (releaseSamples > 0.0)
+            {
+                double releaseStartLevel = envelopeLevel;
+                double releaseProgress = envelopeSampleCounter / releaseSamples;
+                envelopeLevel = releaseStartLevel * (1.0 - releaseProgress);
+                envelopeSampleCounter += 1.0;
+
+                if (envelopeLevel <= 0.0 || envelopeSampleCounter >= releaseSamples)
+                {
+                    envelopeLevel = 0.0;
+                    envelopePhase = EnvelopePhase::Idle;
+                }
+            }
+            else
+            {
+                envelopeLevel = 0.0;
+                envelopePhase = EnvelopePhase::Idle;
+            }
+            break;
+
+        case EnvelopePhase::Idle:
+        default:
+            envelopeLevel = 0.0;
+            break;
+    }
+
+    return static_cast<float>(envelopeLevel);
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

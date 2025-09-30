@@ -111,5 +111,24 @@ private:
     juce::Label grainSizeLabel, grainDensityLabel, grainPositionLabel;
     juce::Label grainSpreadLabel, grainPitchLabel;
 
+    // ADSR controls
+    juce::Slider attackSlider;
+    juce::Slider decaySlider;
+    juce::Slider sustainSlider;
+    juce::Slider releaseSlider;
+    juce::ToggleButton adsrEnableButton;
+
+    juce::Label attackLabel, decayLabel, sustainLabel, releaseLabel;
+
+    // Loop region controls
+    juce::Slider loopStartSlider;
+    juce::Slider loopEndSlider;
+    juce::ToggleButton loopEnableButton;
+
+    juce::Label loopStartLabel, loopEndLabel;
+
+    void setupADSRControls();
+    void setupLoopControls();
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (BotanicaSynthAudioProcessorEditor)
 };
