@@ -83,6 +83,7 @@ public:
     void setGrainReverse(bool reverse);
     void setFreeze(bool freeze);
     void setGranularMode(bool enabled);
+    void setDryWet(float mix); // 0.0 = dry, 1.0 = wet
 
     float getGrainSize() const { return grainSizeMs; }
     float getGrainDensity() const { return grainDensity; }
@@ -92,6 +93,11 @@ public:
     bool getGrainReverse() const { return grainReverse; }
     bool getFreeze() const { return freeze; }
     bool getGranularMode() const { return granularMode; }
+    float getDryWet() const { return dryWetMix; }
+
+    // Master parameters
+    void setMasterGain(float gainDb);
+    float getMasterGain() const { return masterGainDb; }
 
     // ADSR Envelope parameters
     void setAttack(float attackMs);
@@ -141,6 +147,10 @@ private:
     bool grainReverse = false;         // Reverse grain playback
     bool freeze = false;               // Freeze grain position
     bool granularMode = false;         // Enable granular synthesis
+    float dryWetMix = 1.0f;            // 0.0 = dry, 1.0 = wet (granular)
+
+    // Master parameters
+    float masterGainDb = 0.0f;         // Master gain in dB
 
     // Grain management
     struct Grain

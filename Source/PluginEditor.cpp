@@ -127,6 +127,86 @@ void ModernPlayPauseButton::setIsPlaying(bool playing)
 }
 
 //==============================================================================
+ModernStopButton::ModernStopButton()
+{
+    setInterceptsMouseClicks(true, false);
+}
+
+ModernStopButton::~ModernStopButton()
+{
+}
+
+void ModernStopButton::paint(juce::Graphics& g)
+{
+    auto bounds = getLocalBounds().toFloat();
+
+    // Background circle
+    juce::Colour bgColour;
+    if (isPressed)
+        bgColour = juce::Colour(0xffff6b35).darker(0.3f);
+    else if (isHovered)
+        bgColour = juce::Colour(0xffff6b35).brighter(0.2f);
+    else
+        bgColour = juce::Colour(0xff2a2a2a); // Dark grey when not active
+
+    g.setColour(bgColour);
+    g.fillEllipse(bounds);
+
+    // Border
+    g.setColour(juce::Colour(0xff3a3a3a));
+    g.drawEllipse(bounds, 1.0f);
+
+    // Icon area (slightly smaller than button)
+    auto iconBounds = bounds.reduced(bounds.getWidth() * 0.25f);
+    juce::Colour iconColour = juce::Colours::white;
+
+    drawStopIcon(g, iconBounds, iconColour);
+}
+
+void ModernStopButton::drawStopIcon(juce::Graphics& g, juce::Rectangle<float> bounds, juce::Colour colour)
+{
+    g.setColour(colour);
+
+    auto center = bounds.getCentre();
+    auto size = bounds.getWidth() * 0.6f;
+
+    // Draw square for stop icon
+    g.fillRect(center.x - size * 0.4f, center.y - size * 0.4f, size * 0.8f, size * 0.8f);
+}
+
+void ModernStopButton::mouseEnter(const juce::MouseEvent& event)
+{
+    juce::ignoreUnused(event);
+    isHovered = true;
+    repaint();
+}
+
+void ModernStopButton::mouseExit(const juce::MouseEvent& event)
+{
+    juce::ignoreUnused(event);
+    isHovered = false;
+    isPressed = false;
+    repaint();
+}
+
+void ModernStopButton::mouseDown(const juce::MouseEvent& event)
+{
+    juce::ignoreUnused(event);
+    isPressed = true;
+    repaint();
+}
+
+void ModernStopButton::mouseUp(const juce::MouseEvent& event)
+{
+    juce::ignoreUnused(event);
+    isPressed = false;
+    repaint();
+
+    if (isHovered && onClick)
+        onClick();
+}
+
+//==============================================================================
 WaveformDisplay::WaveformDisplay(BotanicaSynthAudioProcessor& processor)
     : audioProcessor(processor)
 {
@@ -178,10 +258,19 @@ void WaveformDisplay::paint(juce::Graphics& g)
         g.setColour(juce::Colour(0xff00aaff).withAlpha(0.1f));
         g.fillRect(loopStartX, 0.0f, loopEndX - loopStartX, static_cast<float>(getHeight()));
 
-        // Draw loop markers
-        g.setColour(juce::Colour(0xff00ff88));
-        g.drawVerticalLine(static_cast<int>(loopStartX), 0.0f, static_cast<float>(getHeight()));
-        g.drawVerticalLine(static_cast<int>(loopEndX), 0.0f, static_cast<float>(getHeight()));
+        // Draw loop markers with thicker lines when hovered
+        bool loopStartHovered = (hoveredHandle == DragTarget::LoopStart);
+        bool loopEndHovered = (hoveredHandle == DragTarget::LoopEnd);
+
+        // Loop start marker
+        g.setColour(loopStartHovered ? juce::Colour(0xffffffff) : juce::Colour(0xff00ff88));
+        float lineThickness = loopStartHovered ? 3.0f : 2.0f;
+        g.drawLine(loopStartX, 0.0f, loopStartX, static_cast<float>(getHeight()), lineThickness);
+
+        // Loop end marker
+        g.setColour(loopEndHovered ? juce::Colour(0xffffffff) : juce::Colour(0xff00ff88));
+        lineThickness = loopEndHovered ? 3.0f : 2.0f;
+        g.drawLine(loopEndX, 0.0f, loopEndX, static_cast<float>(getHeight()), lineThickness);
     }
 
     // Playhead line
@@ -216,19 +305,50 @@ void WaveformDisplay::resized()
 void WaveformDisplay::mouseDown(const juce::MouseEvent& event)
 {
     auto* sampleBuffer = audioProcessor.getCurrentSample();
-    if (sampleBuffer != nullptr && sampleBuffer->getNumSamples() > 0 && getWidth() > 0)
+    if (sampleBuffer == nullptr || sampleBuffer->getNumSamples() == 0 || getWidth() == 0)
+        return;
+
+    // Check if clicking near loop handles when loop is enabled
+    if (audioProcessor.getLoopEnabled())
     {
-        float position = juce::jlimit(0.0f, 1.0f, static_cast<float>(event.x) / getWidth());
-        audioProcessor.triggerSample(position);
+        if (isNearLoopStart(event.x))
+        {
+            currentDragTarget = DragTarget::LoopStart;
+            return;
+        }
+        else if (isNearLoopEnd(event.x))
+        {
+            currentDragTarget = DragTarget::LoopEnd;
+            return;
+        }
     }
+
+    // Otherwise, trigger playback at clicked position
+    currentDragTarget = DragTarget::Playhead;
+    float position = juce::jlimit(0.0f, 1.0f, static_cast<float>(event.x) / getWidth());
+    audioProcessor.triggerSample(position);
 }
 
 void WaveformDisplay::mouseDrag(const juce::MouseEvent& event)
 {
-    auto* sampleBuffer = audioProcessor.getCurrentSample();
-    if (sampleBuffer != nullptr && sampleBuffer->getNumSamples() > 0 && getWidth() > 0)
+    if (getWidth() == 0)
+        return;
+
+    float position = juce::jlimit(0.0f, 1.0f, static_cast<float>(event.x) / getWidth());
+
+    if (currentDragTarget == DragTarget::LoopStart)
     {
-        float position = juce::jlimit(0.0f, 1.0f, static_cast<float>(event.x) / getWidth());
+        audioProcessor.setLoopStart(position);
+        repaint();
+    }
+    else if (currentDragTarget == DragTarget::LoopEnd)
+    {
+        audioProcessor.setLoopEnd(position);
+        repaint();
+    }
+    else if (currentDragTarget == DragTarget::Playhead)
+    {
+        // Continue scrubbing playback position
         audioProcessor.triggerSample(position);
     }
 }
@@ -236,6 +356,58 @@ void WaveformDisplay::mouseDrag(const juce::MouseEvent& event)
 void WaveformDisplay::mouseUp(const juce::MouseEvent& event)
 {
     juce::ignoreUnused(event);
+    currentDragTarget = DragTarget::None;
+}
+
+void WaveformDisplay::mouseMove(const juce::MouseEvent& event)
+{
+    if (!audioProcessor.getLoopEnabled())
+    {
+        if (hoveredHandle != DragTarget::None)
+        {
+            hoveredHandle = DragTarget::None;
+            repaint();
+        }
+        return;
+    }
+
+    // Check if hovering over loop handles
+    DragTarget newHovered = DragTarget::None;
+
+    if (isNearLoopStart(event.x))
+        newHovered = DragTarget::LoopStart;
+    else if (isNearLoopEnd(event.x))
+        newHovered = DragTarget::LoopEnd;
+
+    if (newHovered != hoveredHandle)
+    {
+        hoveredHandle = newHovered;
+        repaint();
+
+        // Change cursor when hovering over handles
+        if (hoveredHandle != DragTarget::None)
+            setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
+        else
+            setMouseCursor(juce::MouseCursor::NormalCursor);
+    }
+}
+
+bool WaveformDisplay::isNearLoopStart(int mouseX) const
+{
+    if (!audioProcessor.getLoopEnabled() || audioProcessor.getSampleLength() == 0)
+        return false;
+
+    float loopStartX = audioProcessor.getLoopStart() * getWidth();
+    return std::abs(mouseX - loopStartX) <= handleHitWidth;
+}
+
+bool WaveformDisplay::isNearLoopEnd(int mouseX) const
+{
+    if (!audioProcessor.getLoopEnabled() || audioProcessor.getSampleLength() == 0)
+        return false;
+
+    float loopEndX = audioProcessor.getLoopEnd() * getWidth();
+    return std::abs(mouseX - loopEndX) <= handleHitWidth;
 }
 
 void WaveformDisplay::loadFile()
@@ -412,16 +584,19 @@ BotanicaSynthAudioProcessorEditor::BotanicaSynthAudioProcessorEditor (BotanicaSy
     playPauseButton.onClick = [this] { audioProcessor.togglePlayback(); };
     addAndMakeVisible(playPauseButton);
 
+    stopButton.onClick = [this] { audioProcessor.stopPlayback(); };
+    addAndMakeVisible(stopButton);
+
     // Setup granular controls
     setupGranularControls();
 
-    // Setup ADSR controls
-    setupADSRControls();
+    // Setup Dry/Wet and Master Gain controls
+    setupMasterControls();
 
     // Setup loop controls
     setupLoopControls();
 
-    setSize (800, 800); // Increased height for all controls
+    setSize (800, 550); // Compact size without ADSR
 
     addKeyListener(this);
     setWantsKeyboardFocus(true);
@@ -446,29 +621,29 @@ void BotanicaSynthAudioProcessorEditor::resized()
 {
     auto bounds = getLocalBounds();
     const int margin = 10;
-    const int knobSize = 70;
-    const int knobSpacing = 15;
-    const int labelHeight = 20;
+    const int knobWidth = 70;  // Width for each knob column (knob + textbox)
+    const int knobSpacing = 5;
+    const int labelHeight = 18;
 
     // Top button area
     auto buttonArea = bounds.removeFromTop(50).reduced(margin);
     auto playButtonSize = buttonArea.getHeight();
     playPauseButton.setBounds(buttonArea.removeFromLeft(playButtonSize));
+    buttonArea.removeFromLeft(5);
+    stopButton.setBounds(buttonArea.removeFromLeft(playButtonSize));
     buttonArea.removeFromLeft(10);
     loadButton.setBounds(buttonArea.removeFromLeft(120));
     buttonArea.removeFromLeft(20);
     granularModeButton.setBounds(buttonArea.removeFromLeft(90));
     buttonArea.removeFromLeft(20);
-    adsrEnableButton.setBounds(buttonArea.removeFromLeft(80));
-    buttonArea.removeFromLeft(20);
     loopEnableButton.setBounds(buttonArea.removeFromLeft(110));
 
-    // Waveform area - reduced height to make room for controls
-    auto waveformArea = bounds.removeFromTop(200);
+    // Waveform area
+    auto waveformArea = bounds.removeFromTop(250);
     waveformDisplay.setBounds(waveformArea.reduced(margin));
 
     // Loop controls area (below waveform)
-    auto loopArea = bounds.removeFromTop(60).reduced(margin);
+    auto loopArea = bounds.removeFromTop(40).reduced(margin);
     loopStartLabel.setBounds(loopArea.removeFromLeft(80));
     loopArea.removeFromLeft(5);
     loopStartSlider.setBounds(loopArea.removeFromLeft(250));
@@ -477,56 +652,58 @@ void BotanicaSynthAudioProcessorEditor::resized()
     loopArea.removeFromLeft(5);
     loopEndSlider.setBounds(loopArea.removeFromLeft(250));
 
+    bounds.removeFromTop(10); // spacing
+
     // Granular controls section
-    auto granularSection = bounds.removeFromTop(knobSize + labelHeight + 50).reduced(margin);
+    auto granularSection = bounds.removeFromTop(130).reduced(margin);
 
-    // Granular knobs row
-    auto granularRow = granularSection.removeFromTop(knobSize + labelHeight);
-    int x = 0;
+    // Granular knobs - each knob column
+    auto granularKnobs = granularSection.removeFromTop(105);
 
-    grainSizeSlider.setBounds(x, 0, knobSize, knobSize);
-    grainSizeLabel.setBounds(x, knobSize + 5, knobSize, labelHeight);
-    x += knobSize + knobSpacing;
+    auto col1 = granularKnobs.removeFromLeft(knobWidth);
+    grainSizeSlider.setBounds(col1.removeFromTop(85));
+    grainSizeLabel.setBounds(col1);
+    granularKnobs.removeFromLeft(knobSpacing);
 
-    grainDensitySlider.setBounds(x, 0, knobSize, knobSize);
-    grainDensityLabel.setBounds(x, knobSize + 5, knobSize, labelHeight);
-    x += knobSize + knobSpacing;
+    auto col2 = granularKnobs.removeFromLeft(knobWidth);
+    grainDensitySlider.setBounds(col2.removeFromTop(85));
+    grainDensityLabel.setBounds(col2);
+    granularKnobs.removeFromLeft(knobSpacing);
 
-    grainPositionSlider.setBounds(x, 0, knobSize, knobSize);
-    grainPositionLabel.setBounds(x, knobSize + 5, knobSize, labelHeight);
-    x += knobSize + knobSpacing;
+    auto col3 = granularKnobs.removeFromLeft(knobWidth);
+    grainPositionSlider.setBounds(col3.removeFromTop(85));
+    grainPositionLabel.setBounds(col3);
+    granularKnobs.removeFromLeft(knobSpacing);
 
-    grainSpreadSlider.setBounds(x, 0, knobSize, knobSize);
-    grainSpreadLabel.setBounds(x, knobSize + 5, knobSize, labelHeight);
-    x += knobSize + knobSpacing;
+    auto col4 = granularKnobs.removeFromLeft(knobWidth);
+    grainSpreadSlider.setBounds(col4.removeFromTop(85));
+    grainSpreadLabel.setBounds(col4);
+    granularKnobs.removeFromLeft(knobSpacing);
 
-    grainPitchSlider.setBounds(x, 0, knobSize, knobSize);
-    grainPitchLabel.setBounds(x, knobSize + 5, knobSize, labelHeight);
+    auto col5 = granularKnobs.removeFromLeft(knobWidth);
+    grainPitchSlider.setBounds(col5.removeFromTop(85));
+    grainPitchLabel.setBounds(col5);
+
+    granularKnobs.removeFromLeft(knobSpacing * 2); // Extra spacing
+
+    // Dry/Wet knob
+    auto col6 = granularKnobs.removeFromLeft(knobWidth);
+    dryWetSlider.setBounds(col6.removeFromTop(85));
+    dryWetLabel.setBounds(col6);
+
+    granularKnobs.removeFromLeft(knobSpacing);
+
+    // Master Gain knob
+    auto col7 = granularKnobs.removeFromLeft(knobWidth);
+    masterGainSlider.setBounds(col7.removeFromTop(85));
+    masterGainLabel.setBounds(col7);
 
     // Granular toggle buttons
-    auto granularToggles = granularSection.removeFromTop(30);
+    granularSection.removeFromTop(5);
+    auto granularToggles = granularSection;
     freezeButton.setBounds(granularToggles.removeFromLeft(80));
     granularToggles.removeFromLeft(20);
     reverseButton.setBounds(granularToggles.removeFromLeft(80));
-
-    // ADSR controls section
-    auto adsrSection = bounds.removeFromTop(knobSize + labelHeight + 20).reduced(margin);
-    x = 0;
-
-    attackSlider.setBounds(x, 0, knobSize, knobSize);
-    attackLabel.setBounds(x, knobSize + 5, knobSize, labelHeight);
-    x += knobSize + knobSpacing;
-
-    decaySlider.setBounds(x, 0, knobSize, knobSize);
-    decayLabel.setBounds(x, knobSize + 5, knobSize, labelHeight);
-    x += knobSize + knobSpacing;
-
-    sustainSlider.setBounds(x, 0, knobSize, knobSize);
-    sustainLabel.setBounds(x, knobSize + 5, knobSize, labelHeight);
-    x += knobSize + knobSpacing;
-
-    releaseSlider.setBounds(x, 0, knobSize, knobSize);
-    releaseLabel.setBounds(x, knobSize + 5, knobSize, labelHeight);
 }
 
 void BotanicaSynthAudioProcessorEditor::timerCallback()
@@ -534,6 +711,10 @@ void BotanicaSynthAudioProcessorEditor::timerCallback()
     waveformDisplay.updatePlayheadPosition();
 
     playPauseButton.setIsPlaying(audioProcessor.isPlaying());
+
+    // Update loop sliders if they changed from waveform dragging
+    loopStartSlider.setValue(audioProcessor.getLoopStart(), juce::dontSendNotification);
+    loopEndSlider.setValue(audioProcessor.getLoopEnd(), juce::dontSendNotification);
 }
 
 bool BotanicaSynthAudioProcessorEditor::keyPressed(const juce::KeyPress& key, juce::Component* originatingComponent)
@@ -671,94 +852,46 @@ void BotanicaSynthAudioProcessorEditor::setupGranularControls()
     addAndMakeVisible(reverseButton);
 }
 
-void BotanicaSynthAudioProcessorEditor::setupADSRControls()
+void BotanicaSynthAudioProcessorEditor::setupMasterControls()
 {
-    // ADSR Enable Toggle
-    adsrEnableButton.setButtonText("ADSR");
-    adsrEnableButton.setColour(juce::ToggleButton::textColourId, juce::Colour(0xffcccccc));
-    adsrEnableButton.onStateChange = [this] {
-        audioProcessor.setADSREnabled(adsrEnableButton.getToggleState());
+    // Dry/Wet Slider (0.0 - 1.0)
+    dryWetSlider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+    dryWetSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 60, 20);
+    dryWetSlider.setRange(0.0, 1.0, 0.01);
+    dryWetSlider.setValue(1.0);
+    dryWetSlider.setColour(juce::Slider::rotarySliderFillColourId, juce::Colour(0xffff6b35));
+    dryWetSlider.setColour(juce::Slider::rotarySliderOutlineColourId, juce::Colour(0xff2a2a2a));
+    dryWetSlider.setColour(juce::Slider::textBoxTextColourId, juce::Colour(0xffcccccc));
+    dryWetSlider.setColour(juce::Slider::textBoxBackgroundColourId, juce::Colour(0xff1a1a1a));
+    dryWetSlider.onValueChange = [this] {
+        audioProcessor.setDryWet(static_cast<float>(dryWetSlider.getValue()));
     };
-    addAndMakeVisible(adsrEnableButton);
+    addAndMakeVisible(dryWetSlider);
 
-    // Attack Slider (0.1ms - 5000ms)
-    attackSlider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-    attackSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 60, 20);
-    attackSlider.setRange(0.1, 5000.0, 0.1);
-    attackSlider.setValue(10.0);
-    attackSlider.setSkewFactorFromMidPoint(100.0);
-    attackSlider.setColour(juce::Slider::rotarySliderFillColourId, juce::Colour(0xff00ff88));
-    attackSlider.setColour(juce::Slider::rotarySliderOutlineColourId, juce::Colour(0xff2a2a2a));
-    attackSlider.setColour(juce::Slider::textBoxTextColourId, juce::Colour(0xffcccccc));
-    attackSlider.setColour(juce::Slider::textBoxBackgroundColourId, juce::Colour(0xff1a1a1a));
-    attackSlider.onValueChange = [this] {
-        audioProcessor.setAttack(static_cast<float>(attackSlider.getValue()));
+    dryWetLabel.setText("Dry/Wet", juce::dontSendNotification);
+    dryWetLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcccccc));
+    dryWetLabel.setJustificationType(juce::Justification::centred);
+    addAndMakeVisible(dryWetLabel);
+
+    // Master Gain Slider (-60dB to +12dB)
+    masterGainSlider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+    masterGainSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 60, 20);
+    masterGainSlider.setRange(-60.0, 12.0, 0.1);
+    masterGainSlider.setValue(0.0);
+    masterGainSlider.setColour(juce::Slider::rotarySliderFillColourId, juce::Colour(0xffff6b35));
+    masterGainSlider.setColour(juce::Slider::rotarySliderOutlineColourId, juce::Colour(0xff2a2a2a));
+    masterGainSlider.setColour(juce::Slider::textBoxTextColourId, juce::Colour(0xffcccccc));
+    masterGainSlider.setColour(juce::Slider::textBoxBackgroundColourId, juce::Colour(0xff1a1a1a));
+    masterGainSlider.setSkewFactorFromMidPoint(-12.0); // More resolution around 0dB
+    masterGainSlider.onValueChange = [this] {
+        audioProcessor.setMasterGain(static_cast<float>(masterGainSlider.getValue()));
     };
-    addAndMakeVisible(attackSlider);
+    addAndMakeVisible(masterGainSlider);
 
-    attackLabel.setText("Attack", juce::dontSendNotification);
-    attackLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcccccc));
-    attackLabel.setJustificationType(juce::Justification::centred);
-    addAndMakeVisible(attackLabel);
-
-    // Decay Slider (0.1ms - 5000ms)
-    decaySlider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-    decaySlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 60, 20);
-    decaySlider.setRange(0.1, 5000.0, 0.1);
-    decaySlider.setValue(100.0);
-    decaySlider.setSkewFactorFromMidPoint(100.0);
-    decaySlider.setColour(juce::Slider::rotarySliderFillColourId, juce::Colour(0xff00ff88));
-    decaySlider.setColour(juce::Slider::rotarySliderOutlineColourId, juce::Colour(0xff2a2a2a));
-    decaySlider.setColour(juce::Slider::textBoxTextColourId, juce::Colour(0xffcccccc));
-    decaySlider.setColour(juce::Slider::textBoxBackgroundColourId, juce::Colour(0xff1a1a1a));
-    decaySlider.onValueChange = [this] {
-        audioProcessor.setDecay(static_cast<float>(decaySlider.getValue()));
-    };
-    addAndMakeVisible(decaySlider);
-
-    decayLabel.setText("Decay", juce::dontSendNotification);
-    decayLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcccccc));
-    decayLabel.setJustificationType(juce::Justification::centred);
-    addAndMakeVisible(decayLabel);
-
-    // Sustain Slider (0.0 - 1.0)
-    sustainSlider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-    sustainSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 60, 20);
-    sustainSlider.setRange(0.0, 1.0, 0.01);
-    sustainSlider.setValue(0.7);
-    sustainSlider.setColour(juce::Slider::rotarySliderFillColourId, juce::Colour(0xff00ff88));
-    sustainSlider.setColour(juce::Slider::rotarySliderOutlineColourId, juce::Colour(0xff2a2a2a));
-    sustainSlider.setColour(juce::Slider::textBoxTextColourId, juce::Colour(0xffcccccc));
-    sustainSlider.setColour(juce::Slider::textBoxBackgroundColourId, juce::Colour(0xff1a1a1a));
-    sustainSlider.onValueChange = [this] {
-        audioProcessor.setSustain(static_cast<float>(sustainSlider.getValue()));
-    };
-    addAndMakeVisible(sustainSlider);
-
-    sustainLabel.setText("Sustain", juce::dontSendNotification);
-    sustainLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcccccc));
-    sustainLabel.setJustificationType(juce::Justification::centred);
-    addAndMakeVisible(sustainLabel);
-
-    // Release Slider (0.1ms - 5000ms)
-    releaseSlider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-    releaseSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 60, 20);
-    releaseSlider.setRange(0.1, 5000.0, 0.1);
-    releaseSlider.setValue(200.0);
-    releaseSlider.setSkewFactorFromMidPoint(100.0);
-    releaseSlider.setColour(juce::Slider::rotarySliderFillColourId, juce::Colour(0xff00ff88));
-    releaseSlider.setColour(juce::Slider::rotarySliderOutlineColourId, juce::Colour(0xff2a2a2a));
-    releaseSlider.setColour(juce::Slider::textBoxTextColourId, juce::Colour(0xffcccccc));
-    releaseSlider.setColour(juce::Slider::textBoxBackgroundColourId, juce::Colour(0xff1a1a1a));
-    releaseSlider.onValueChange = [this] {
-        audioProcessor.setRelease(static_cast<float>(releaseSlider.getValue()));
-    };
-    addAndMakeVisible(releaseSlider);
-
-    releaseLabel.setText("Release", juce::dontSendNotification);
-    releaseLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcccccc));
-    releaseLabel.setJustificationType(juce::Justification::centred);
-    addAndMakeVisible(releaseLabel);
+    masterGainLabel.setText("Gain", juce::dontSendNotification);
+    masterGainLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcccccc));
+    masterGainLabel.setJustificationType(juce::Justification::centred);
+    addAndMakeVisible(masterGainLabel);
 }
 
 void BotanicaSynthAudioProcessorEditor::setupLoopControls()

@@ -134,7 +134,6 @@ bool BotanicaSynthAudioProcessor::isBusesLayoutSupported (const BusesLayout& lay
 
 void BotanicaSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
-    juce::ignoreUnused(midiMessages);
     juce::ScopedNoDenormals noDenormals;
     auto totalNumInputChannels  = getTotalNumInputChannels();
     auto totalNumOutputChannels = getTotalNumOutputChannels();
@@ -146,13 +145,89 @@ void BotanicaSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer
 
     juce::ScopedLock lock(bufferLock);
 
+    // Process MIDI messages
+    for (const auto metadata : midiMessages)
+    {
+        auto message = metadata.getMessage();
+
+        if (message.isNoteOn())
+        {
+            // MIDI note-on: Start playback from loop start or beginning
+            if (sampleBuffer.getNumSamples() > 0)
+            {
+                if (loopEnabled)
+                {
+                    playbackPosition = loopStart * sampleBuffer.getNumSamples();
+                    pausedPosition = playbackPosition;
+                }
+                else
+                {
+                    playbackPosition = 0.0;
+                    pausedPosition = 0.0;
+                }
+            }
+        }
+        else if (message.isNoteOff())
+        {
+            // MIDI note-off: Stop all playback immediately
+            playbackPosition = -1.0;
+            clearAllGrains(); // Stop granular processing
+        }
+    }
+
     // Only process audio if playback is active
     if (sampleBuffer.getNumSamples() > 0 && playbackPosition >= 0.0)
     {
         if (granularMode)
         {
-            // Granular synthesis mode - only when playing
-            updateGranularSynthesis(buffer);
+            // Granular synthesis mode with dry/wet mixing
+            juce::AudioBuffer<float> dryBuffer(totalNumOutputChannels, buffer.getNumSamples());
+            dryBuffer.clear();
+            juce::AudioBuffer<float> wetBuffer(totalNumOutputChannels, buffer.getNumSamples());
+            wetBuffer.clear();
+
+            // Generate dry signal (normal playback)
+            const int numSamplesToProcess = buffer.getNumSamples();
+            const int sampleBufferChannels = juce::jmin(sampleBuffer.getNumChannels(), totalNumOutputChannels);
+            const double sampleBufferLength = static_cast<double>(sampleBuffer.getNumSamples());
+            double loopStartSample = loopEnabled ? loopStart * sampleBufferLength : 0.0;
+            double loopEndSample = loopEnabled ? loopEnd * sampleBufferLength : sampleBufferLength;
+            double tempPlaybackPos = playbackPosition;
+
+            for (int sample = 0; sample < numSamplesToProcess; ++sample)
+            {
+                if (tempPlaybackPos >= 0.0 && tempPlaybackPos < sampleBufferLength - 1.0)
+                {
+                    for (int channel = 0; channel < sampleBufferChannels; ++channel)
+                    {
+                        auto* dryData = dryBuffer.getWritePointer(channel);
+                        dryData[sample] = getInterpolatedSample(channel, tempPlaybackPos);
+                    }
+                    tempPlaybackPos += 1.0;
+
+                    if (loopEnabled && tempPlaybackPos >= loopEndSample)
+                        tempPlaybackPos = loopStartSample;
+                }
+            }
+
+            // Generate wet signal (granular)
+            updateGranularSynthesis(wetBuffer);
+
+            // Mix dry and wet signals
+            for (int channel = 0; channel < totalNumOutputChannels; ++channel)
+            {
+                auto* outputData = buffer.getWritePointer(channel);
+                const auto* dryData = dryBuffer.getReadPointer(channel);
+                const auto* wetData = wetBuffer.getReadPointer(channel);
+
+                for (int sample = 0; sample < numSamplesToProcess; ++sample)
+                {
+                    outputData[sample] = dryData[sample] * (1.0f - dryWetMix) + wetData[sample] * dryWetMix;
+                }
+            }
+
+            // Update actual playback position
+            playbackPosition = tempPlaybackPos;
         }
         else
         {
@@ -169,40 +244,53 @@ void BotanicaSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer
             {
                 if (playbackPosition >= 0.0 && playbackPosition < sampleBufferLength - 1.0)
                 {
-                    // Process ADSR envelope
-                    float envelopeGain = processEnvelope();
-
                     for (int channel = 0; channel < sampleBufferChannels; ++channel)
                     {
                         auto* outputData = buffer.getWritePointer(channel);
-                        float sampleValue = getInterpolatedSample(channel, playbackPosition);
-                        outputData[sample] = sampleValue * envelopeGain;
+                        outputData[sample] = getInterpolatedSample(channel, playbackPosition);
                     }
                     playbackPosition += 1.0;
 
                     // Check if we've reached the loop end point
                     if (loopEnabled && playbackPosition >= loopEndSample)
                     {
+                        // Loop back to start of loop region
                         playbackPosition = loopStartSample;
                         pausedPosition = loopStartSample;
                     }
                 }
                 else
                 {
-                    if (!isLooping && !loopEnabled)
+                    // Reached end of sample
+                    if (loopEnabled)
                     {
+                        // Loop back to loop start
+                        playbackPosition = loopStartSample;
+                        pausedPosition = loopStartSample;
+                    }
+                    else if (isLooping)
+                    {
+                        // Standard looping - back to beginning
+                        playbackPosition = 0.0;
+                        pausedPosition = 0.0;
+                    }
+                    else
+                    {
+                        // No looping - stop playback
                         pausedPosition = 0.0;
                         playbackPosition = -1.0;
                         break;
                     }
-                    else
-                    {
-                        playbackPosition = loopEnabled ? loopStartSample : 0.0;
-                        pausedPosition = playbackPosition;
-                    }
                 }
             }
         }
+    }
+
+    // Apply master gain
+    float masterGainLinear = juce::Decibels::decibelsToGain(masterGainDb);
+    for (int channel = 0; channel < totalNumOutputChannels; ++channel)
+    {
+        buffer.applyGain(channel, 0, buffer.getNumSamples(), masterGainLinear);
     }
 }
 
@@ -262,10 +350,6 @@ void BotanicaSynthAudioProcessor::triggerSample(float position)
 
         playbackPosition = newPos;
         pausedPosition = newPos; // Also update pause position so it remembers this spot
-
-        // Trigger ADSR envelope when starting playback
-        if (adsrEnabled)
-            triggerEnvelope();
     }
 }
 
@@ -273,9 +357,14 @@ void BotanicaSynthAudioProcessor::stopPlayback()
 {
     juce::ScopedLock lock(bufferLock);
     playbackPosition = -1.0;
-    pausedPosition = 0.0; // Reset to beginning when explicitly stopped
+
+    // Reset to loop start if loop enabled, otherwise to beginning
+    if (loopEnabled && sampleBuffer.getNumSamples() > 0)
+        pausedPosition = loopStart * sampleBuffer.getNumSamples();
+    else
+        pausedPosition = 0.0;
+
     clearAllGrains(); // Clear any active granular grains
-    resetEnvelope(); // Reset ADSR envelope
 }
 
 void BotanicaSynthAudioProcessor::togglePlayback()
@@ -289,21 +378,23 @@ void BotanicaSynthAudioProcessor::togglePlayback()
             pausedPosition = playbackPosition;
             playbackPosition = -1.0;
             clearAllGrains(); // Clear grains when pausing
-
-            // Trigger release phase of ADSR
-            if (adsrEnabled)
-                releaseEnvelope();
         }
         else
         {
-            // Currently paused - resume from paused position
-            playbackPosition = pausedPosition;
-            // Ensure we don't start beyond the end of the sample
-            playbackPosition = juce::jlimit(0.0, static_cast<double>(sampleBuffer.getNumSamples()) - 1.0, playbackPosition);
-
-            // Trigger ADSR envelope when resuming
-            if (adsrEnabled)
-                triggerEnvelope();
+            // Currently paused - resume from appropriate position
+            if (loopEnabled)
+            {
+                // When loop is enabled, always start from loop start
+                playbackPosition = loopStart * sampleBuffer.getNumSamples();
+                pausedPosition = playbackPosition;
+            }
+            else
+            {
+                // Resume from paused position
+                playbackPosition = pausedPosition;
+                // Ensure we don't start beyond the end of the sample
+                playbackPosition = juce::jlimit(0.0, static_cast<double>(sampleBuffer.getNumSamples()) - 1.0, playbackPosition);
+            }
         }
     }
 }
@@ -391,6 +482,18 @@ void BotanicaSynthAudioProcessor::setGranularMode(bool enabled)
     }
 }
 
+void BotanicaSynthAudioProcessor::setDryWet(float mix)
+{
+    juce::ScopedLock lock(bufferLock);
+    dryWetMix = juce::jlimit(0.0f, 1.0f, mix);
+}
+
+void BotanicaSynthAudioProcessor::setMasterGain(float gainDb)
+{
+    juce::ScopedLock lock(bufferLock);
+    masterGainDb = juce::jlimit(-60.0f, 12.0f, gainDb);
+}
+
 // Granular synthesis core methods
 void BotanicaSynthAudioProcessor::updateGranularSynthesis(juce::AudioBuffer<float>& buffer)
 {
@@ -472,11 +575,29 @@ void BotanicaSynthAudioProcessor::triggerNewGrain()
     grain.currentPosition = 0.0;
     grain.samplesRemaining = static_cast<int>(grainLengthSamples);
 
-    // Calculate grain start position
-    double basePosition = freeze ? frozenPosition : grainPosition * sampleBuffer.getNumSamples();
-    double spreadAmount = (random.nextFloat() - 0.5f) * 2.0f * grainSpread * sampleBuffer.getNumSamples();
-    grain.startPosition = juce::jlimit(0.0, static_cast<double>(sampleBuffer.getNumSamples() - grainLengthSamples),
-                                     basePosition + spreadAmount);
+    // Calculate grain start position - respect loop region if enabled
+    double minPosition, maxPosition, rangeSize;
+
+    if (loopEnabled)
+    {
+        // Use loop region for grain placement
+        minPosition = loopStart * sampleBuffer.getNumSamples();
+        maxPosition = loopEnd * sampleBuffer.getNumSamples();
+        rangeSize = maxPosition - minPosition;
+
+        double basePosition = freeze ? frozenPosition : (minPosition + grainPosition * rangeSize);
+        double spreadAmount = (random.nextFloat() - 0.5f) * 2.0f * grainSpread * rangeSize;
+        grain.startPosition = juce::jlimit(minPosition, maxPosition - grainLengthSamples,
+                                         basePosition + spreadAmount);
+    }
+    else
+    {
+        // Use full sample for grain placement
+        double basePosition = freeze ? frozenPosition : grainPosition * sampleBuffer.getNumSamples();
+        double spreadAmount = (random.nextFloat() - 0.5f) * 2.0f * grainSpread * sampleBuffer.getNumSamples();
+        grain.startPosition = juce::jlimit(0.0, static_cast<double>(sampleBuffer.getNumSamples() - grainLengthSamples),
+                                         basePosition + spreadAmount);
+    }
 
     // Set grain properties
     grain.pitchRatio = grainPitch;
